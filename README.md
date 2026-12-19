@@ -101,6 +101,75 @@ int  uedit_completions_add(uedit_completions_t *c, const char *text, const char 
 - On Windows, pass a waitable `HANDLE` as `event_handle`, or `NULL` if unused.
 - All callbacks run on the same thread that called `uedit_read()`; no background thread is created.
 
+## How Suggestions & Completion Work
+
+`uedit.h` itself has **no** built-in command list and **never** touches the filesystem. Instead, it delegates context-aware suggestions and completion to two optional callbacks so any application (REPL, debugger, shell, SQL client, synth) can complete whatever makes sense at the cursor:
+
+1. **Inline ghost hints (`hint_cb`):**
+   - Called on every refresh when the cursor is at the end of the line.
+   - Inspects `buf[0..cur]` and optionally fills two strings:
+     - `accept_out`: text appended in dim gray that the user can accept with **`Right Arrow`** or **`Ctrl+F`** (e.g., the rest of a command name or filename).
+     - `desc_out`: informational dim text shown next to `accept_out` that is **never** inserted (e.g., `-- set filter cutoff` or `(dir)`). You can leave `accept_out` empty and set only `desc_out` to show a live argument hint after a command + space.
+   - If `hint_cb` returns `0` (or is `NULL`) and `history_hints = 1`, `uedit` falls back to suggesting the most recent matching line from history.
+
+2. **Tab completion (`complete_cb`):**
+   - Called when the user presses **`Tab`** anywhere in the line.
+   - Your callback looks backwards from `cur` to find the token being edited (a command word, a `-flag`, a filename inside quotes/brackets, etc.) and sets:
+     - `out->replace_start`: byte offset in `buf` where that token begins (so `uedit` only replaces `buf[replace_start..cur]`, leaving everything before it untouched).
+     - `out->append_space`: `1` to add a trailing space on a unique match, `0` if you want to stay inside the token (such as a directory path ending in `/`).
+   - Push candidates with `uedit_completions_add(out, text, desc)`:
+     - **1 match:** immediately replaces `buf[replace_start..cur]` with `text`.
+     - **Multiple matches:** extends to the longest common prefix; pressing `Tab` again prints the candidate list (with dim descriptions if provided) above the prompt.
+
+### Recipe: Context-Aware Filename Completion
+
+Because `complete_cb` receives the whole buffer and cursor offset, you can switch completion modes based on what the user is typing — for example, completing filenames whenever the cursor is inside `[...]` (or after a keyword like `load `):
+
+```c
+#include <dirent.h>
+#include <sys/stat.h>
+
+static int complete_path(const char *prefix, int replace_start, uedit_completions_t *out) {
+    char dir_path[512];
+    const char *slash = strrchr(prefix, '/');
+    const char *bslash = strrchr(prefix, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+    const char *base = slash ? slash + 1 : prefix;
+    size_t dir_len = slash ? (size_t)(slash - prefix + 1) : 0;
+
+    if (slash) snprintf(dir_path, sizeof(dir_path), "%.*s", (int)dir_len, prefix);
+    else       snprintf(dir_path, sizeof(dir_path), ".");
+
+    DIR *d = opendir(dir_path);
+    if (!d) return 0;
+
+    out->replace_start = replace_start;
+    out->append_space = 0; /* keep cursor inside path/brackets */
+
+    size_t blen = strlen(base);
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && out->count < UEDIT_MAX_COMPLETIONS) {
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if (blen == 0 && name[0] == '.') continue;
+        if (blen > 0 && strncmp(name, base, blen) != 0) continue;
+
+        char full[640], cand[128];
+        if (slash) snprintf(full, sizeof(full), "%.*s%s", (int)dir_len, prefix, name);
+        else       snprintf(full, sizeof(full), "%s", name);
+
+        struct stat st;
+        int is_dir = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+        snprintf(cand, sizeof(cand), is_dir ? "%s/" : "%s", full);
+        uedit_completions_add(out, cand, is_dir ? "dir" : "file");
+    }
+    closedir(d);
+    return out->count;
+}
+```
+
+You can also call the exact same `complete_path()` helper from `hint_cb` and return `comp.items[0].text + prefix_len` in `accept_out` to get live inline filename ghost hints as you type.
+
 ## Extended Example (Hints, Completion, Status Bar, Async Events)
 
 ```c
